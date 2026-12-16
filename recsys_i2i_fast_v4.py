@@ -23,6 +23,10 @@ class Ctx:
 
 
 def _clean_meta_columns(df, columns=("microcat_id", "location_id", "region_id")):
+    """Приводит метаданные к числам; отрицательные ID считает пропусками.
+
+    Так combine_first() сможет заполнить их значениями из истории.
+    """
     out = df.copy()
     for col in columns:
         out[col] = pd.to_numeric(out[col], errors="coerce")
@@ -31,6 +35,10 @@ def _clean_meta_columns(df, columns=("microcat_id", "location_id", "region_id"))
 
 
 def _read_history_meta(data_dir, mcols):
+    """Берёт первые найденные валидные метаданные объявления.
+
+    Для bucket нужны microcat_id и region_id; location_id необязателен.
+    """
     hm = pd.read_parquet(f"{data_dir}/history.parquet", columns=mcols)
     hm = hm.dropna(subset=["item_id"])
     hm = _clean_meta_columns(hm)
@@ -53,6 +61,7 @@ def _read_history_meta(data_dir, mcols):
 
 
 def _safe_anchor_context(R, c):
+    """Добавляет группу, локацию и микрокатегорию опорного объявления."""
     out = R.copy()
     a = out["a"].to_numpy(dtype=np.int64, copy=False)
     valid = (a >= 0) & (a < c.ni)
@@ -73,16 +82,20 @@ def _safe_anchor_context(R, c):
 
 
 def encode_event_types(event_type, chunk_size=5_000_000):
-    """Кодирует event_type без преобразования всей Arrow-колонки в object."""
+    """Кодирует типы событий по чанкам, не создавая общий object-массив.
+
+    Неизвестные и пустые типы получают код -1 и удаляются при подготовке.
+    """
     n = len(event_type)
     codes = np.full(n, -1, dtype=np.int8)
 
     for start in range(0, n, chunk_size):
         stop = min(start + chunk_size, n)
         block = event_type.iloc[start:stop]
-        target = codes[start:stop]
+        target = codes[start:stop]  # Срез массива codes для текущего блока.
 
         for name, code in TYPE_ID.items():
+            # Сравнение выполняется в Arrow; в NumPy попадает только маска блока.
             mask = block.eq(name).fillna(False).to_numpy(
                 dtype=np.bool_, na_value=False, copy=False
             )
@@ -128,6 +141,7 @@ def prepare(data_dir, debug_frac):
     c.users = pd.Index(pd.unique(np.concatenate([his.user_id.values, req.user_id.values])))
     c.ni, c.nu = len(c.items), len(c.users)
 
+    # Каталог задаёт активность; отрицательные метаданные заполняем из истории.
     cat_meta = _clean_meta_columns(cat[mcols].drop_duplicates("item_id", keep="first")).copy()
     cat_meta["active"] = True
     hist_meta = _clean_meta_columns(hmeta.copy())
@@ -151,11 +165,13 @@ def prepare(data_dir, debug_frac):
             validate="one_to_one"
         )
         for col in ("microcat_id", "location_id", "region_id"):
+            # Отрицательные значения с обеих сторон уже заменены на NaN.
             merged[col] = merged[f"{col}_cat"].combine_first(merged[f"{col}_hist"])
         meta_cat = merged[["item_id", "microcat_id", "location_id", "region_id", "active"]]
     else:
         meta_cat = cat_meta[["item_id", "microcat_id", "location_id", "region_id", "active"]]
 
+    # Объявления только из истории считаем неактивными.
     cat_ids = pd.Index(cat_meta.item_id)
     hist_only = hist_meta[~hist_meta.item_id.isin(cat_ids)].copy()
     hist_only["active"] = False
@@ -167,6 +183,8 @@ def prepare(data_dir, debug_frac):
     for col in ("microcat_id", "location_id", "region_id"):
         meta[col] = pd.to_numeric(meta[col], errors="coerce").fillna(-1).astype(np.int64)
 
+    # Восстанавливаем регион по локации, если связь однозначна:
+    # минимум 5 записей и не менее 98% указывают на один регион.
     loc_region_rows = meta[(meta.location_id >= 0) & (meta.region_id >= 0)]
     if len(loc_region_rows):
         lr = (loc_region_rows.groupby(["location_id", "region_id"]).size()
@@ -185,6 +203,7 @@ def prepare(data_dir, debug_frac):
         meta.loc[miss_region, "region_id"] = inferred_region.fillna(-1).astype(np.int64)
         log(f"region imputed from location: {int(inferred_region.notna().sum()):,}")
 
+    # Каждому сочетанию микрокатегории и региона соответствует свой bucket.
     valid_pair = (meta.microcat_id >= 0) & (meta.region_id >= 0)
     meta["bucket"] = -1
     if valid_pair.any():
@@ -245,6 +264,7 @@ def prepare(data_dir, debug_frac):
     )
     c.req = _safe_anchor_context(c.req, c)
 
+    # Проверяем, насколько заполнены метаданные.
     n_req = len(c.req)
     valid_idx = (c.req.a.to_numpy() >= 0) & (c.req.a.to_numpy() < c.ni)
     valid_bucket = c.req.ab.to_numpy() >= 0
@@ -276,13 +296,14 @@ def prepare(data_dir, debug_frac):
 
 
 def sample_requests(c, T, window, n, seed=0, pos_only=True):
-    """Синтетические исторические запросы для временной валидации."""
+    """Создаёт исторические запросы для временной проверки."""
     h = c.h
     v = h[(h.typ == 0) & (h.t >= T - window) & (h.t < T)].copy()
     if pos_only:
         m = h[(h.typ == 2) & (h.t >= T) & (h.t < T + LABEL_H)]
         v = v[v.u.isin(np.unique(m.u.values))]
 
+    # Берём один anchor на пользователя, чтобы активные пользователи не перевешивали выборку.
     v = v.sample(frac=1.0, random_state=seed).drop_duplicates("u")
     v = v[(v.i >= 0) & (v.i < c.ni)]
     v = v[c.bucket[v.i.values] >= 0]
@@ -336,6 +357,7 @@ def item_feats(h, T, ni):
 
 
 def cooc_cands(Xt, Xs, deg, anchors, c, topk, anchor_bucket_map=None, chunk=512):
+    """Подбирает похожие объявления из группы опорного объявления."""
     anchors = np.asarray(anchors, dtype=np.int64)
     anchors = anchors[(anchors >= 0) & (anchors < c.ni)]
     if anchor_bucket_map is None:
@@ -369,6 +391,11 @@ def cooc_cands(Xt, Xs, deg, anchors, c, topk, anchor_bucket_map=None, chunk=512)
 
 def infer_anchor_buckets(Xt, Xs, deg, anchors, c, top_neighbors=100,
                          min_support=3, min_share=0.28, chunk=256):
+    """Определяет группу опорного объявления по похожим объявлениям с известными метаданными.
+
+    Группа назначается, только если с ней согласны несколько соседей.
+    Кандидаты фильтруются по выбранным микрокатегории и региону.
+    """
     anchors = np.unique(np.asarray(anchors, dtype=np.int64))
     anchors = anchors[(anchors >= 0) & (anchors < c.ni) & (c.bucket[anchors] < 0)]
     inferred = {}
@@ -396,7 +423,7 @@ def infer_anchor_buckets(Xt, Xs, deg, anchors, c, top_neighbors=100,
                 take = np.argpartition(sim, -top_neighbors)[-top_neighbors:]
                 cols, sim = cols[take], sim[take]
             b = c.bucket[cols]
-            # Weighted vote by cosine similarity, with an additional count check.
+            # Учитываем косинусное сходство и число соседей в каждой группе.
             unique_b, inv = np.unique(b, return_inverse=True)
             weights = np.bincount(inv, weights=sim, minlength=len(unique_b))
             counts = np.bincount(inv, minlength=len(unique_b))
@@ -425,12 +452,15 @@ def _message_keys(hu, ni):
 
 def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
           cooc_share=0.8, with_labels=True, expand_pop_top=300):
+    """Формирует кандидатов и признаки в группе опорного объявления."""
     ni = c.ni
     R = _safe_anchor_context(R, c)
     h = c.h[c.h.t < T]
     log(f"  state T={T}: events={len(h):,}")
     Xt, Xs, deg = build_matrix(h, T, c.nu, ni, tau)
 
+    # Для опорного объявления без метаданных определяем bucket по активным похожим объявлениям.
+    # При слабом или неоднозначном голосовании bucket не назначаем.
     missing_anchor_ids = np.unique(R.loc[R.ab < 0, "a"].to_numpy(dtype=np.int64))
     inferred_map, inferred_conf, inferred_support = infer_anchor_buckets(
         Xt, Xs, deg, missing_anchor_ids, c,
@@ -439,6 +469,7 @@ def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
     if inferred_map:
         mask = R.ab < 0
         R.loc[mask, "ab"] = R.loc[mask, "a"].map(inferred_map).fillna(-1).astype(np.int64)
+        # Берём микрокатегорию из найденного bucket для пользовательских признаков.
         valid_mask = R.ab >= 0
         R.loc[valid_mask, "am"] = R.loc[valid_mask, "ab"].map(
             lambda b: c.bucket_mc[int(b)] if int(b) < len(c.bucket_mc) else -1
@@ -461,6 +492,7 @@ def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
     valid_R = R[R.ab >= 0].copy()
     log(f"  anchors valid bucket={len(valid_R):,}/{len(R):,}")
 
+    # --- Кандидаты по совместным действиям
     anchors = np.unique(valid_R.a.values)
     anchor_bucket_map = (
         valid_R.drop_duplicates("a").set_index("a")["ab"].astype(int).to_dict()
@@ -476,6 +508,7 @@ def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
     else:
         C = pd.DataFrame(columns=["rq", "u", "a", "c", "cooc", "cos", "src", "pre"])
 
+    # --- Популярные кандидаты: только активные объявления с валидным bucket.
     idx = np.flatnonzero(c.active & (c.bucket >= 0))
     base = pd.DataFrame(
         {"c": idx, "b": c.bucket[idx], "l": c.loc[idx], "ps": pop_score[idx], "p1": pop1[idx]}
@@ -507,6 +540,8 @@ def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
     else:
         PR = pd.DataFrame(columns=["rq", "u", "a", "c", "pre", "src"])
 
+    # Если кандидатов мало, расширяем список популярных объявлений.
+    # Так фильтр сообщений не оставит запрос без рекомендаций.
     pair_frames = []
     if len(C):
         pair_frames.append(C[["rq", "c"]])
@@ -540,11 +575,13 @@ def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
         E["src"] = 0
         if len(E):
             E = E.sort_values(["rq", "pre"], ascending=[True, False]).drop_duplicates(["rq", "c"])
+            # Добавляем расширенный список к популярным кандидатам без дублей.
             PR = pd.concat([PR, E], ignore_index=True).sort_values(
                 ["rq", "pre"], ascending=[True, False]
             ).drop_duplicates(["rq", "c"])
             n_expanded_rows = len(E)
 
+    # --- Доли источников и добор недостающих кандидатов
     if len(C):
         C = C.sort_values(["rq", "pre"], ascending=[True, False]).copy()
         C["_src_rank"] = C.groupby("rq").cumcount()
@@ -595,6 +632,7 @@ def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
         F["cooc"] = pd.Series(dtype=np.float32)
         F["cos"] = pd.Series(dtype=np.float32)
 
+    # Проверяем покрытие кандидатами.
     n_with = int(F.rq.nunique()) if len(F) else 0
     n_empty = int(len(R) - n_with)
     log(f"  candidates: requests={len(R):,}, with_candidates={n_with:,}, empty={n_empty:,}, expanded_pop_rows={n_expanded_rows:,}")
@@ -603,6 +641,7 @@ def build(c, T, R, tau, ncand=100, npop=60, topk_anchor=150,
     aa = F.a.to_numpy(dtype=np.int64)
     uu = F.u.to_numpy(dtype=np.int64)
 
+    # --- Признаки кандидатов
     for k, arr in pf.items():
         F[k] = arr[cc]
     F["pop"] = pop_score[cc]
@@ -742,7 +781,7 @@ def main():
             expand_pop_top=a.expand_pop_top,
         )
         save_candidate_diagnostics(c.req, Fte, a.out)
-        # Сохраняем простой CSV кандидатов для spot-check.
+        # Сохраняем примеры кандидатов для быстрой проверки.
         if len(Fte):
             Fte[["rq", "u", "a", "c", "src", "pre"]].to_csv(
                 os.path.join(a.out, "candidate_sample.csv"), index=False, encoding="utf-8"
@@ -809,6 +848,7 @@ def main():
     metrics["top_features"] = [f"{k}:{int(v)}" for k, v in imp[:12]]
     log(json.dumps(metrics, ensure_ascii=False, indent=1))
 
+    # Переобучаем модель на обучающей и проверочной выборках.
     Fv_final = Fv.copy()
     Fv_final["rq"] = Fv_final["rq"].astype(np.int64) + int(Ft.rq.max()) + 1
     F_final = pd.concat([Ft, Fv_final], ignore_index=True).sort_values("rq")
